@@ -177,6 +177,83 @@ def refresh_trending_cache() -> dict[str, Any]:
     return {"task": "refresh_trending_cache", "trending": trending["count"], "deals": deals["count"]}
 
 
+#: Tables whose timestamps describe the simulated business timeline. ML telemetry
+#: (model registry, prediction logs, feature store) records real wall-clock events
+#: and is never shifted.
+TIMELINE_TABLES = (
+    "products", "users", "orders", "order_items", "reviews", "user_events", "search_events",
+    "recommendations", "customer_segments", "forecasts", "price_predictions",
+)
+
+
+def refresh_demo_timeline(now: datetime | None = None) -> dict[str, Any]:
+    """Roll the synthetic dataset forward so a long-running demo never goes stale.
+
+    The seeded history ends on the day it was generated, so dashboards that look at
+    the last 30 days, trending rails and forecasts quietly empty out over time. When
+    ``DEMO_TIMELINE_AUTOSHIFT`` is on, every timestamp up to the newest seeded order
+    is moved forward by the largest whole number of weeks that keeps it in the past.
+    Whole weeks preserve the day-of-week seasonality the forecaster learns, and rows
+    created by real visitors after that point are left untouched.
+    """
+    from sqlalchemy import Date, DateTime, text
+
+    from app.core.config import settings
+    from app.core.db import Base, engine
+    from app.models import Order
+
+    if not settings.DEMO_TIMELINE_AUTOSHIFT:
+        return {"task": "refresh_demo_timeline", "skipped": "DEMO_TIMELINE_AUTOSHIFT is disabled"}
+
+    now = now or datetime.now(timezone.utc)
+    with session_scope() as db:
+        anchor = _as_utc(db.execute(select(func.max(Order.placed_at))).scalar())
+    if anchor is None:
+        return {"task": "refresh_demo_timeline", "skipped": "no orders to anchor on"}
+
+    shift_days = ((now - anchor).days // 7) * 7
+    if shift_days < 7:
+        return {"task": "refresh_demo_timeline", "shift_days": 0, "latest_order": anchor.isoformat()}
+
+    dialect = engine.dialect.name
+    params: dict[str, Any] = {"days": shift_days}
+    if dialect == "postgresql":
+        params["anchor"] = anchor
+        shifted = 'CASE WHEN "{c}" <= :anchor THEN "{c}" + make_interval(days => :days) ELSE "{c}" END'
+    elif dialect == "sqlite":
+        # Stored as text, 'YYYY-MM-DD HH:MM:SS.ffffff' (SQLAlchemy's format), so the
+        # comparison is lexicographic and the anchor must use the same layout. Shift
+        # the first 19 characters and keep the fractional seconds verbatim.
+        params["anchor"] = anchor.replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S.%f")
+        params["modifier"] = f"+{shift_days} days"
+        shifted = ('CASE WHEN "{c}" <= :anchor '
+                   "THEN strftime('%Y-%m-%d %H:%M:%S', \"{c}\", :modifier) || substr(\"{c}\", 20) "
+                   'ELSE "{c}" END')
+    else:  # pragma: no cover - only PostgreSQL and SQLite are supported
+        return {"task": "refresh_demo_timeline", "skipped": f"unsupported dialect {dialect}"}
+
+    import app.models  # noqa: F401  make sure every table is registered
+
+    updated: dict[str, int] = {}
+    with engine.begin() as conn:
+        for name in TIMELINE_TABLES:
+            table = Base.metadata.tables.get(name)
+            if table is None:
+                continue
+            columns = [c.name for c in table.columns if isinstance(c.type, DateTime | Date)]
+            if not columns:
+                continue
+            assignments = ", ".join(f'"{c}" = ' + shifted.format(c=c) for c in columns)
+            result = conn.execute(text(f'UPDATE "{name}" SET {assignments}'), params)
+            updated[name] = result.rowcount or 0
+
+    from app.core.cache import get_cache
+
+    get_cache().clear()
+    return {"task": "refresh_demo_timeline", "shift_days": shift_days,
+            "previous_latest_order": anchor.isoformat(), "rows": updated}
+
+
 #: name -> (callable, interval in seconds)
 SCHEDULE: dict[str, tuple[Any, int]] = {
     "flush_prediction_logs": (flush_prediction_logs, 60),
@@ -186,6 +263,9 @@ SCHEDULE: dict[str, tuple[Any, int]] = {
     "compute_feature_store": (compute_feature_store, 1800),
     "refresh_search_index": (refresh_search_index, 3600),
 }
+
+#: Runs from the in-process scheduler too, but is a no-op unless enabled.
+SCHEDULE["refresh_demo_timeline"] = (refresh_demo_timeline, 6 * 3600)
 
 ALL_TASKS = {name: fn for name, (fn, _) in SCHEDULE.items()}
 

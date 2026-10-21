@@ -7,15 +7,25 @@ stack is runnable with zero external services.
 """
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # repo_root/backend/app/core/config.py -> repo_root
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# Hosting providers (Neon, Supabase, Vercel Postgres, Render, Heroku...) hand out
+# `postgres://` or `postgresql://` URLs. SQLAlchemy maps both to the psycopg2
+# driver, which this project does not install, so they are rewritten to psycopg 3.
+_PG_SCHEME_ALIASES = ("postgres://", "postgresql://", "postgresql+psycopg2://")
+# Env vars checked, in order, when DATABASE_URL itself is not set. These are the
+# names the Vercel Neon / Postgres integrations inject.
+_DATABASE_URL_FALLBACKS = ("POSTGRES_URL", "DATABASE_URL_UNPOOLED", "POSTGRES_URL_NON_POOLING")
+_PRISMA_ONLY_PARAMS = {"pgbouncer", "schema", "connection_limit", "pool_timeout"}
 
 
 class Settings(BaseSettings):
@@ -63,12 +73,25 @@ class Settings(BaseSettings):
     RATE_LIMIT_WINDOW_SECONDS: int = 60
     ADMIN_EMAIL: str = "admin@ecommerce-intelligence.local"
     ADMIN_PASSWORD: str = "admin-change-me"
+    # Shared secret for scheduled maintenance calls (Vercel Cron sends it as a
+    # bearer token). Empty disables token access; admins can still trigger runs.
+    CRON_SECRET: str = ""
+
+    # ---- frontend ----------------------------------------------------
+    # Built SPA (`npm run build` output) served by the API itself, giving a
+    # single-origin deployment (Vercel, or `make build && make dev-backend`).
+    # Empty, or a directory without index.html => API-only, as with docker compose.
+    FRONTEND_DIST_DIR: str = str(REPO_ROOT / "frontend" / "dist")
 
     # ---- ml ----------------------------------------------------------
     MODEL_PATH: str = str(REPO_ROOT / "ml" / "models")
     DATA_PATH: str = str(REPO_ROOT / "data")
     ML_AUTOLOAD: bool = True
     ML_DRIFT_THRESHOLD: float = 0.2
+    # Hosted demos only: the synthetic dataset ends on the day it was seeded, so
+    # every "last 30 days" view slowly empties. When enabled, maintenance rolls
+    # the synthetic timeline forward in whole weeks (see refresh_demo_timeline).
+    DEMO_TIMELINE_AUTOSHIFT: bool = False
 
     # ---- workers -----------------------------------------------------
     CELERY_BROKER_URL: str = ""   # empty => in-process thread executor
@@ -89,6 +112,25 @@ class Settings(BaseSettings):
     RANK_W_PERSONAL: float = 0.08
     RANK_W_AVAILABILITY: float = 0.05
 
+    @model_validator(mode="before")
+    @classmethod
+    def _database_url_fallbacks(cls, data: Any) -> Any:
+        """Accept the connection-string names that hosting integrations inject."""
+        if not isinstance(data, dict):
+            return data
+        if any(key.lower() == "database_url" and str(value or "").strip() for key, value in data.items()):
+            return data
+        for name in _DATABASE_URL_FALLBACKS:
+            value = os.environ.get(name, "").strip()
+            if value:
+                return {**data, "DATABASE_URL": value}
+        return data
+
+    @field_validator("DATABASE_URL")
+    @classmethod
+    def _normalise_database_url(cls, v: str) -> str:
+        return normalise_database_url(v)
+
     @field_validator("LOG_LEVEL")
     @classmethod
     def _upper(cls, v: str) -> str:
@@ -106,6 +148,12 @@ class Settings(BaseSettings):
         self.DATABASE_URL = _anchor_sqlite_url(self.DATABASE_URL)
         self.MODEL_PATH = str(_anchor_path(self.MODEL_PATH))
         self.DATA_PATH = str(_anchor_path(self.DATA_PATH))
+        if self.FRONTEND_DIST_DIR:
+            self.FRONTEND_DIST_DIR = str(_anchor_path(self.FRONTEND_DIST_DIR))
+        if self.is_serverless and ("://localhost" in self.REDIS_URL or "://127.0.0.1" in self.REDIS_URL):
+            # A serverless instance never has a Redis next to it; skip the doomed
+            # connection attempt on every cold start and use the in-process cache.
+            self.REDIS_URL = ""
         return self
 
     # ---- derived -----------------------------------------------------
@@ -131,6 +179,11 @@ class Settings(BaseSettings):
     @property
     def is_sqlite(self) -> bool:
         return self.DATABASE_URL.startswith("sqlite")
+
+    @property
+    def is_serverless(self) -> bool:
+        """True on Vercel / AWS Lambda style platforms (short-lived instances)."""
+        return bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
 
     @property
     def model_dir(self) -> Path:
@@ -180,6 +233,25 @@ class Settings(BaseSettings):
         if self.DEBUG:
             problems.append("DEBUG must be disabled in production")
         return problems
+
+
+def normalise_database_url(url: str) -> str:
+    """`postgres://u:p@h/db` -> `postgresql+psycopg://u:p@h/db`; anything else untouched.
+
+    Prisma-only query parameters (``pgbouncer``, ``schema``, ``connection_limit``,
+    ``pool_timeout``) are dropped because libpq rejects unknown options.
+    """
+    url = (url or "").strip()
+    for alias in _PG_SCHEME_ALIASES:
+        if url.startswith(alias):
+            url = "postgresql+psycopg://" + url[len(alias):]
+            break
+    if not url.startswith("postgresql+psycopg://") or "?" not in url:
+        return url
+    base, _, query = url.partition("?")
+    kept = [part for part in query.split("&")
+            if part and part.split("=", 1)[0].lower() not in _PRISMA_ONLY_PARAMS]
+    return f"{base}?{'&'.join(kept)}" if kept else base
 
 
 def _anchor_path(value: str) -> Path:

@@ -62,11 +62,24 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             response.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
-            response.headers.setdefault(
-                "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'",
-            )
+            response.headers.setdefault("Content-Security-Policy", content_security_policy(request.url.path))
         return response
+
+
+# Swagger UI and ReDoc load their bundles from jsDelivr and bootstrap with an
+# inline script; under the app-wide policy both pages rendered blank in production.
+DOCS_PATHS = ("/docs", "/docs/oauth2-redirect", "/redoc")
+APP_CSP = "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'"
+DOCS_CSP = (
+    "default-src 'self'; img-src 'self' data: https:; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+    "font-src 'self' data: https://fonts.gstatic.com; worker-src 'self' blob:"
+)
+
+
+def content_security_policy(path: str) -> str:
+    return DOCS_CSP if path in DOCS_PATHS else APP_CSP
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

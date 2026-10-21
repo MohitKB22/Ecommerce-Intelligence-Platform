@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 from ml.features.embeddings import tokenize
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.cache import get_cache
@@ -386,7 +386,9 @@ class SearchService:
             select(
                 SearchEvent.normalized_query,
                 func.count(SearchEvent.id).label("searches"),
-                func.sum(func.coalesce(SearchEvent.clicked_product_id, 0) > 0).label("clicks"),
+                # SUM(boolean) only works on SQLite; PostgreSQL needs an explicit
+                # 0/1 CASE (the same portable form analytics_service uses).
+                func.sum(case((SearchEvent.clicked_product_id.isnot(None), 1), else_=0)).label("clicks"),
             )
             .where(SearchEvent.occurred_at >= since, SearchEvent.normalized_query != "")
             .group_by(SearchEvent.normalized_query)

@@ -7,6 +7,7 @@ from app.api.v1 import (
     events,
     health,
     intelligence,
+    maintenance,
     products,
     recommendations,
     search,
@@ -24,5 +25,6 @@ api_router.include_router(users.router)
 api_router.include_router(intelligence.router)
 api_router.include_router(analytics.router)
 api_router.include_router(analytics.ml_router)
+api_router.include_router(maintenance.router)
 
 __all__ = ["api_router"]

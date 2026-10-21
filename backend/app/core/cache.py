@@ -235,6 +235,10 @@ class CacheService:
     def invalidate_namespace(self, namespace: str) -> int:
         return self._backend.delete_prefix("eci:" + namespace + ":")
 
+    def clear(self) -> int:
+        """Drop every application cache entry (used after bulk data rewrites)."""
+        return self._backend.delete_prefix("eci:")
+
     def rate_limit(self, identity: str, limit: int, window_seconds: int) -> tuple[bool, int]:
         """Fixed-window limiter. Returns (allowed, current_count)."""
         bucket = int(time.time() // window_seconds)

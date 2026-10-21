@@ -1,5 +1,48 @@
 # Deployment
 
+## Free hosting: Vercel + Neon (single origin)
+
+Everything runs on free tiers: one Vercel **Hobby** project serves the React app and
+the FastAPI backend from the same origin, and Neon's **Free** plan provides
+PostgreSQL. Neither needs a payment method; when a free limit is reached they stop
+serving rather than bill (Neon suspends compute until the next month; Vercel Hobby
+pauses the over-limit feature). Hobby is for non-commercial use. Free-tier terms
+change, so re-check [vercel.com/pricing](https://vercel.com/pricing) and
+[neon.com/pricing](https://neon.com/pricing) occasionally.
+
+How it fits together (`vercel.json`, `index.py`, `scripts/vercel_build.py`):
+
+| Piece | What happens |
+| --- | --- |
+| Build | `scripts/vercel_build.py`: `alembic upgrade head`, seed the synthetic dataset if the database is empty, sync the admin password, train all five models into `ml/models` (shipped with the function), compute the feature store, score reviews, build the SPA into `public/` (CDN) and `frontend/dist` (deep-link fallback). Any failing step fails the build, so a broken release never replaces the live one. Preview builds skip database writes. |
+| Runtime | One Python function, `index.py` → `app.main:app`, 300 s max. Redis is not needed: a localhost `REDIS_URL` is ignored on Vercel and the in-process cache is used. Connection pool 2 + 3 per instance. |
+| Background jobs | No worker process: Vercel Cron calls `GET /api/v1/maintenance/run` daily (Hobby allows one run per day) with `CRON_SECRET` as bearer token; prediction logs also flush themselves. |
+| Database | Neon, connected from the Vercel project's **Storage** tab. `DATABASE_URL` / `DATABASE_URL_UNPOOLED` are injected; `postgres://` URLs are rewritten to the psycopg 3 driver and Prisma-only parameters dropped. |
+
+### Setup (Vercel dashboard)
+
+1. **Add New → Project**, import the repository, Root Directory `./` (the
+   repository root). The preset and build command come from `vercel.json`.
+2. **Storage → Create Database → Neon**, plan **Free**, Auth and Realtime off;
+   connect it to Production and Preview with no variable prefix.
+3. **Settings → Environment Variables** (Production and Preview):
+
+   | Variable | Value |
+   | --- | --- |
+   | `ENVIRONMENT` | `production` |
+   | `SECRET_KEY` | random, e.g. `openssl rand -hex 32` |
+   | `ADMIN_PASSWORD` | the admin sign-in password (user `admin@ecommerce-intelligence.local`, or set `ADMIN_EMAIL`) |
+   | `CRON_SECRET` | random, e.g. `openssl rand -hex 32` |
+   | `DEMO_TIMELINE_AUTOSHIFT` | `true` (keeps "last 30 days" views populated) |
+
+   The build refuses to deploy without PostgreSQL, a non-default `SECRET_KEY` or
+   a non-default `ADMIN_PASSWORD`.
+4. **Deployments → Redeploy.** The first build takes a few minutes (seeding and
+   training); later builds skip the seed.
+5. Check it: Actions → **Verify live deployment** → Run workflow with the URL.
+   Add the repository secrets `SMOKE_ADMIN_EMAIL` / `SMOKE_ADMIN_PASSWORD` to
+   include the admin pages.
+
 ## Docker Compose (recommended)
 
 ```bash

@@ -2,6 +2,10 @@
 
 Tests run against a small, deterministic synthetic dataset in an isolated SQLite
 database so the suite is fast, hermetic and needs no external services.
+
+Set ``TEST_DATABASE_URL`` to a *disposable* PostgreSQL database to run the same
+suite against the production database engine (CI does this). The schema in that
+database is dropped and recreated at the start of the session.
 """
 from __future__ import annotations
 
@@ -22,7 +26,8 @@ for path in (str(REPO_ROOT), str(BACKEND_ROOT)):
 # settings are read at import time.
 _TMP = Path(tempfile.mkdtemp(prefix="eci-tests-"))
 os.environ.setdefault("ENVIRONMENT", "test")
-os.environ["DATABASE_URL"] = f"sqlite:///{_TMP / 'test.db'}"
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL or f"sqlite:///{_TMP / 'test.db'}"
 os.environ["MODEL_PATH"] = str(_TMP / "models")
 os.environ["REDIS_URL"] = ""          # force the in-memory cache backend
 os.environ["CELERY_BROKER_URL"] = ""
@@ -32,6 +37,8 @@ os.environ["LOG_LEVEL"] = "WARNING"
 os.environ["SECRET_KEY"] = "test-secret-key-not-for-production"
 os.environ["ADMIN_EMAIL"] = "admin@test.local"
 os.environ["ADMIN_PASSWORD"] = "test-admin-password"
+os.environ["FRONTEND_DIST_DIR"] = ""   # API-only unless a test opts in
+os.environ["CRON_SECRET"] = "test-cron-secret"
 
 
 @pytest.fixture(scope="session")
@@ -42,10 +49,14 @@ def tmp_root() -> Path:
 @pytest.fixture(scope="session")
 def seeded_db(tmp_root: Path):
     """Create the schema and load a compact synthetic dataset once per session."""
-    from app.core.db import create_all, engine
+    from app.core.db import Base, create_all, engine
     from ml.datasets.synthetic import GeneratorConfig
     from scripts.seed_database import seed
 
+    if TEST_DATABASE_URL:
+        import app.models  # noqa: F401  register every table before dropping
+
+        Base.metadata.drop_all(bind=engine)
     create_all()
     cfg = GeneratorConfig(
         n_users=120, n_products=90, n_days=180, seed=4242,

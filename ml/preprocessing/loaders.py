@@ -14,6 +14,9 @@ from sqlalchemy.engine import Engine
 
 
 def _read(engine: Engine, sql: str, params: dict | None = None) -> pd.DataFrame:
+    # Every query has an ORDER BY: SQL leaves row order undefined, and PostgreSQL's
+    # hash joins return a different order than SQLite. Positional train/test splits
+    # downstream must see the same rows in the same order on every engine.
     with engine.connect() as conn:
         return pd.read_sql(text(sql), conn, params=params or {})
 
@@ -27,6 +30,7 @@ def load_products(engine: Engine) -> pd.DataFrame:
         FROM products p
         JOIN categories c ON c.id = p.category_id
         JOIN brands b ON b.id = p.brand_id
+        ORDER BY p.id
     """)
     for col in ("tags", "specifications"):
         if col in df.columns:
@@ -52,6 +56,7 @@ def load_users(engine: Engine) -> pd.DataFrame:
         SELECT id, email, full_name, role, is_active, country, signup_source, created_at, last_active_at,
                preferred_categories, preferred_brands, price_sensitivity
         FROM users
+        ORDER BY id
     """)
     for col in ("preferred_categories", "preferred_brands"):
         if col in df.columns:
@@ -70,6 +75,7 @@ def load_events(engine: Engine, since: datetime | None = None) -> pd.DataFrame:
     if since is not None:
         sql += " WHERE occurred_at >= :since"
         params["since"] = since
+    sql += " ORDER BY id"
     df = _read(engine, sql, params)
     df["occurred_at"] = pd.to_datetime(df["occurred_at"], errors="coerce", utc=True)
     return df.dropna(subset=["occurred_at"])
@@ -80,6 +86,7 @@ def load_orders(engine: Engine) -> pd.DataFrame:
         SELECT o.id, o.user_id, o.status, o.total_amount, o.discount_amount, o.item_count,
                o.channel, o.placed_at
         FROM orders o
+        ORDER BY o.id
     """)
     df["placed_at"] = pd.to_datetime(df["placed_at"], errors="coerce", utc=True)
     return df
@@ -92,6 +99,7 @@ def load_order_items(engine: Engine) -> pd.DataFrame:
         FROM order_items oi
         JOIN orders o ON o.id = oi.order_id
         JOIN products p ON p.id = oi.product_id
+        ORDER BY oi.id
     """)
     df["placed_at"] = pd.to_datetime(df["placed_at"], errors="coerce", utc=True)
     return df
@@ -102,6 +110,7 @@ def load_reviews(engine: Engine) -> pd.DataFrame:
         SELECT id, product_id, user_id, rating, title, body, verified_purchase, helpful_votes,
                sentiment_label, sentiment_score, created_at
         FROM reviews
+        ORDER BY id
     """)
     df["created_at"] = pd.to_datetime(df["created_at"], errors="coerce", utc=True)
     return df
@@ -112,6 +121,7 @@ def load_search_events(engine: Engine) -> pd.DataFrame:
         SELECT id, user_id, query, normalized_query, result_count, clicked_product_id, clicked_position,
                converted, latency_ms, occurred_at
         FROM search_events
+        ORDER BY id
     """)
     df["occurred_at"] = pd.to_datetime(df["occurred_at"], errors="coerce", utc=True)
     return df
@@ -125,6 +135,7 @@ def load_daily_demand(engine: Engine) -> pd.DataFrame:
         FROM order_items oi
         JOIN orders o ON o.id = oi.order_id
         WHERE o.status IN ('paid','shipped','delivered')
+        ORDER BY oi.id
     """)
     if df.empty:
         return pd.DataFrame(columns=["product_id", "date", "units", "revenue", "avg_price"])
