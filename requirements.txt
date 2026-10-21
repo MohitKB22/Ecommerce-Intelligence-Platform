@@ -1,0 +1,4 @@
+# Runtime dependencies for hosted deployments (Vercel installs this file).
+# The FastAPI backend's real dependency list lives in backend/requirements.txt;
+# it is included here so there is exactly one place to change a version.
+-r backend/requirements.txt

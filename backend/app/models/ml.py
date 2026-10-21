@@ -60,7 +60,7 @@ class ModelRegistryEntry(Base, PKMixin, TimestampMixin):
     name: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
     version: Mapped[str] = mapped_column(String(40), nullable=False)
     stage: Mapped[str] = mapped_column(String(20), nullable=False, default="production", index=True)
-    algorithm: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    algorithm: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     artifact_path: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     dataset_version: Mapped[str] = mapped_column(String(40), nullable=False, default="")
     training_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

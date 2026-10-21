@@ -18,13 +18,14 @@ if str(REPO_ROOT) not in sys.path:
 from fastapi import FastAPI  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
-from fastapi.responses import RedirectResponse  # noqa: E402
+from fastapi.responses import FileResponse, RedirectResponse, Response  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
 
 from app.api.v1 import api_router  # noqa: E402
 from app.core.cache import get_cache  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.db import create_all, ping  # noqa: E402
-from app.core.errors import register_exception_handlers  # noqa: E402
+from app.core.errors import NotFoundError, register_exception_handlers  # noqa: E402
 from app.core.logging_config import configure_logging, get_logger  # noqa: E402
 from app.middleware import RateLimitMiddleware, RequestContextMiddleware, SecurityHeadersMiddleware  # noqa: E402
 from app.ml.model_store import get_model_store  # noqa: E402
@@ -67,6 +68,7 @@ TAGS_METADATA = [
     {"name": "intelligence", "description": "Sentiment, forecasting, pricing and segmentation."},
     {"name": "analytics", "description": "Business and AI analytics (admin only)."},
     {"name": "ml-monitoring", "description": "Model registry, drift and serving health (admin only)."},
+    {"name": "maintenance", "description": "Scheduled background jobs for worker-less deployments (cron/admin)."},
 ]
 
 
@@ -129,8 +131,12 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
     app.include_router(api_router, prefix=settings.API_V1_PREFIX)
 
+    frontend_dir = _frontend_dist()
+
     @app.get("/", include_in_schema=False)
-    def root() -> RedirectResponse:
+    def root() -> Response:
+        if frontend_dir is not None:
+            return FileResponse(frontend_dir / "index.html", headers=_HTML_CACHE_HEADERS)
         return RedirectResponse(url="/docs")
 
     @app.get("/api", include_in_schema=False)
@@ -144,7 +150,53 @@ def create_app() -> FastAPI:
             "data_notice": "All bundled catalogue and customer data is synthetic.",
         }
 
+    if frontend_dir is not None:
+        _mount_frontend(app, frontend_dir)
+
     return app
+
+
+# index.html must always be revalidated so a new deployment's hashed assets load;
+# the hashed files under /assets are immutable and cached for a year.
+_HTML_CACHE_HEADERS = {"Cache-Control": "no-cache"}
+_RESERVED_PREFIXES = ("api/", "docs", "redoc", "openapi.json")
+
+
+def _frontend_dist() -> Path | None:
+    """The built SPA directory, when this deployment serves the frontend itself."""
+    if not settings.FRONTEND_DIST_DIR:
+        return None
+    directory = Path(settings.FRONTEND_DIST_DIR)
+    return directory.resolve() if (directory / "index.html").is_file() else None
+
+
+def _mount_frontend(app: FastAPI, directory: Path) -> None:
+    """Serve the React build and fall back to index.html for client-side routes.
+
+    Registered after every API route, so `/api/...` always reaches the API and an
+    unknown API path still gets the JSON error envelope rather than HTML.
+    """
+    assets = directory / "assets"
+    if assets.is_dir():
+        app.mount("/assets", _ImmutableStaticFiles(directory=assets), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str) -> Response:
+        if full_path.startswith(_RESERVED_PREFIXES) or full_path == "api":
+            # Same envelope (and request id) as every other API error.
+            raise NotFoundError(f"No route for /{full_path}.")
+        candidate = (directory / full_path).resolve()
+        if full_path and candidate.is_file() and candidate.is_relative_to(directory):
+            return FileResponse(candidate)
+        return FileResponse(directory / "index.html", headers=_HTML_CACHE_HEADERS)
+
+
+class _ImmutableStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
 
 
 app = create_app()

@@ -23,6 +23,14 @@ logger = get_logger("model_store")
 
 MODEL_NAMES = ("recommendation", "segmentation", "sentiment", "forecasting", "price_prediction")
 PREDICTION_SAMPLE_RATE = 0.15
+# Sampled prediction logs are normally persisted by the background worker. A
+# deployment without one (plain `uvicorn`, serverless platforms) used to buffer
+# them forever: memory grew without bound and the monitoring dashboard stayed
+# empty. The store now flushes on its own once either threshold is reached, and
+# never holds more than MAX_PENDING_PREDICTIONS rows.
+AUTO_FLUSH_BATCH = 25
+AUTO_FLUSH_INTERVAL_S = 60.0
+MAX_PENDING_PREDICTIONS = 5000
 
 
 @dataclass
@@ -88,6 +96,9 @@ class ModelStore:
         self._lock = threading.RLock()
         self._missing: dict[str, str] = {}
         self._pending_predictions: list[dict[str, Any]] = []
+        self._flush_lock = threading.Lock()
+        self._last_flush = time.monotonic()
+        self.auto_flush = True
 
     # ---- loading -----------------------------------------------------
     def _registry(self):
@@ -190,7 +201,7 @@ class ModelStore:
             if model is not None:
                 model.record(latency_ms, box.get("prediction"), ok)
             if random.random() < PREDICTION_SAMPLE_RATE or not ok:
-                self._pending_predictions.append({
+                self._record_prediction({
                     "model_name": name,
                     "model_version": model.version if model else "unknown",
                     "entity_type": entity_type,
@@ -202,6 +213,27 @@ class ModelStore:
                     "features": {},
                     "predicted_at": datetime.now(timezone.utc),
                 })
+
+    def _record_prediction(self, row: dict[str, Any]) -> None:
+        with self._lock:
+            self._pending_predictions.append(row)
+            overflow = len(self._pending_predictions) - MAX_PENDING_PREDICTIONS
+            if overflow > 0:
+                del self._pending_predictions[:overflow]
+            due = (len(self._pending_predictions) >= AUTO_FLUSH_BATCH
+                   or time.monotonic() - self._last_flush >= AUTO_FLUSH_INTERVAL_S)
+        if due and self.auto_flush:
+            self.maybe_flush()
+
+    def maybe_flush(self) -> int:
+        """Flush unless another thread is already doing so; never blocks or raises."""
+        if not self._flush_lock.acquire(blocking=False):
+            return 0
+        try:
+            self._last_flush = time.monotonic()
+            return self.flush_predictions()
+        finally:
+            self._flush_lock.release()
 
     def drain_predictions(self, limit: int = 500) -> list[dict[str, Any]]:
         with self._lock:

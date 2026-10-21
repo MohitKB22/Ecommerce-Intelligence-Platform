@@ -38,13 +38,32 @@ def _engine_kwargs(url: str) -> dict[str, Any]:
             if db_path and db_path != ":memory:":
                 Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         return kwargs
+    pool_size, max_overflow = settings.DB_POOL_SIZE, settings.DB_MAX_OVERFLOW
+    if settings.is_serverless:
+        # Many short-lived instances each holding 30 connections would exhaust a
+        # small managed Postgres; a couple per instance is plenty.
+        pool_size, max_overflow = min(pool_size, 2), min(max_overflow, 3)
+    connect_args: dict[str, Any] = {"connect_timeout": 15, "application_name": "ecommerce-intelligence"}
+    if _uses_transaction_pooler(url):
+        # PgBouncer-style transaction pooling cannot rely on server-side prepared
+        # statements; psycopg 3 creates them automatically after 5 executions.
+        connect_args["prepare_threshold"] = None
     return {
-        "pool_size": settings.DB_POOL_SIZE,
-        "max_overflow": settings.DB_MAX_OVERFLOW,
+        "pool_size": pool_size,
+        "max_overflow": max_overflow,
         "pool_pre_ping": True,
-        "pool_recycle": 1800,
+        # Managed/serverless Postgres (e.g. Neon) suspends idle compute and drops
+        # connections; recycle well before that so pre-ping rarely has to.
+        "pool_recycle": 240 if settings.is_serverless else 1800,
+        "connect_args": connect_args,
         "future": True,
     }
+
+
+def _uses_transaction_pooler(url: str) -> bool:
+    lowered = url.lower()
+    # Neon pooled hosts contain "-pooler."; Supabase's transaction pooler is :6543.
+    return "-pooler." in lowered or ":6543/" in lowered or "pooler.supabase.com" in lowered
 
 
 def build_engine(url: str | None = None, echo: bool | None = None) -> Engine:
